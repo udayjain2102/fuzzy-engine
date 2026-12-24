@@ -1,4 +1,8 @@
 function car_builder
+% CAR_BUILDER  Base Simulink model: one integrator and the longitudinal force balance.
+% Constants come from vehicle_params. The car is held in 2nd gear with constant peak
+% torque, so the model is only valid below the 2nd-gear redline (about 97 km/h).
+% NOT RUN: written without access to Simulink. vehicle_step.m is the tested model.
 model = 'full_car';
 
 
@@ -14,13 +18,16 @@ end
 open_system(model);
 
 
-m  = 1200;
-rho = 1.225; Cd = 0.32; A = 2.2;
-Cr = 0.015; g = 9.81;
-dragGain = 0.5*rho*Cd*A;
+p = vehicle_params();
+m = p.m;  g = p.g;  Cr = p.Cr;
+dragGain = 0.5*p.rho*p.Cd*p.A;
+max_drive = max(p.torque)*p.ratios(2)*p.eta/p.r;   % N at the road, full throttle, 2nd gear
+max_brake = p.mu*m*g;                              % N, the most the tyres can give
 
 
 ensureBlock([model '/Integrator'],'simulink/Continuous/Integrator');
+set_param([model '/Integrator'],'LimitOutput','on',...
+    'LowerSaturationLimit','0','UpperSaturationLimit','inf');   % brakes cannot reverse the car
 ensureBlock([model '/v2'],'simulink/Math Operations/Product');
 
 ensureBlock([model '/DragGain'],'simulink/Math Operations/Gain');
@@ -30,7 +37,7 @@ ensureBlock([model '/AccelGain'],'simulink/Math Operations/Gain');
 set_param([model '/AccelGain'],'Gain',num2str(1/m));
 
 ensureBlock([model '/Sum'],'simulink/Math Operations/Sum');
-set_param([model '/Sum'],'Inputs','++++-');
+set_param([model '/Sum'],'Inputs','+----');   % drive - drag - roll - brake - slope
 
 ensureBlock([model '/Scope'],'simulink/Sinks/Scope');
 
@@ -50,13 +57,10 @@ ensureBlock([model '/SlopeForce'],'simulink/Math Operations/Gain');
 set_param([model '/SlopeForce'],'Gain',num2str(m*g));
 
 ensureBlock([model '/ThrottleGain'],'simulink/Math Operations/Gain');
-set_param([model '/ThrottleGain'],'Gain','4000');
+set_param([model '/ThrottleGain'],'Gain',num2str(max_drive));
 
 ensureBlock([model '/BrakeGain'],'simulink/Math Operations/Gain');
-set_param([model '/BrakeGain'],'Gain','5000');
-
-ensureBlock([model '/One'],'simulink/Sources/Constant');
-set_param([model '/One'],'Value','1');
+set_param([model '/BrakeGain'],'Gain',num2str(max_brake));
 
 ensureBlock([model '/ThrottleStep'],        'simulink/Sources/Step');
 set_param([model '/ThrottleStep'],'Time','1','After','0.6');
@@ -65,16 +69,8 @@ ensureBlock([model '/BrakeStep'],           'simulink/Sources/Step');
 set_param([model '/BrakeStep'],'Time','8','After','0.7');
 
 
-if isBlock([model '/Pedals'])
-    delete_block([model '/Pedals']);
-end
-
-add_block('simulink/Signal Routing/Mux',[model '/Pedals'], ...
-    'Inputs','2','MakeNameUnique','off');
-
-
 safe_line(model,'Integrator/1','v2/1');
-safe_line(model,'One/1','v2/2');
+safe_line(model,'Integrator/1','v2/2');   % v*v, because drag grows with speed squared
 safe_line(model,'v2/1','DragGain/1');
 
 safe_line(model,'DragGain/1','Sum/2');
@@ -90,11 +86,8 @@ safe_line(model,'AccelGain/1','Integrator/1');
 safe_line(model,'Integrator/1','Scope/1');
 
 % pedals wiring
-safe_line(model,'ThrottleStep/1','Pedals/1');
-safe_line(model,'BrakeStep/1','Pedals/2');
-
-safe_line(model,'Pedals/1','ThrottleGain/1');
-safe_line(model,'Pedals/2','BrakeGain/1');
+safe_line(model,'ThrottleStep/1','ThrottleGain/1');
+safe_line(model,'BrakeStep/1','BrakeGain/1');
 
 safe_line(model,'ThrottleGain/1','Sum/1');
 safe_line(model,'BrakeGain/1','Sum/4');

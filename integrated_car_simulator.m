@@ -1,30 +1,10 @@
 function integrated_car_simulator()
-% INTEGRATED CAR SIMULATOR - Combines Simulink physics with Phase 1 graphics
-% Uses your Simulink model's physics (ABS, cruise, etc.) with interactive controls
+% INTEGRATED CAR SIMULATOR - Interactive driving with ABS and cruise control
+% The physics is vehicle_step.m, the same function the automated tests use.
+% Simulink is not needed; the Simulink model (build_car) is a separate, simpler version.
 
 clc;
 disp('🔧 INTEGRATED CAR SIMULATOR');
-disp('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-disp('Checking for Simulink model...');
-
-model = 'full_car';
-
-% Check if model exists, if not build it
-if ~exist([model '.slx'], 'file')
-    disp('Model not found. Building it now...');
-    try
-        build_car();  % Your build function
-        disp('✔ Model built successfully!');
-    catch
-        error('Could not build model. Make sure build_car.m is in your path.');
-    end
-else
-    if ~bdIsLoaded(model)
-        load_system(model);
-    end
-    disp('✔ Model loaded!');
-end
-
 disp('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
 disp('Controls:');
 disp('  ↑ Up Arrow    = Throttle');
@@ -36,19 +16,11 @@ disp('━━━━━━━━━━━━━━━━━━━━━━━━�
 disp('Starting in 2 seconds...');
 pause(2);
 
-% Vehicle parameters (matching your Simulink model)
-m = 1200;           % mass (kg)
-L = 2.7;            % wheelbase (m)
+% Vehicle: shared parameters, shared physics state
+p = vehicle_params();
+state = vehicle_state(0, p);
 max_steer = 30;     % max steering angle (degrees)
-max_speed = 50;     % max speed (m/s)
-
-% Physics (from your model)
-rho = 1.225; Cd = 0.32; A = 2.2;
-Cr = 0.015; g = 9.81;
-dragGain = 0.5*rho*Cd*A;
-r = 0.30; gear = 9;
-engine_gain = 350;
-brake_gain = 9000;
+max_speed = 50;     % top of the speed gauge (m/s)
 
 % Simulation
 dt = 0.03;
@@ -67,16 +39,16 @@ brake = 0;
 steer_angle = 0;
 cruise_enabled = false;
 cruise_target = 20;  % m/s
+cruise_integral = 0;
 
 % ABS state
 abs_active = false;
-slip_ratio = 0;
 
 % Performance tracking
 lap_time = 0;
 max_speed_reached = 0;
 max_gforce = 0;
-brake_events = 0;
+max_rpm = 0;
 abs_activations = 0;
 energy_used = 0;  % Joules
 distance_traveled = 0;  % meters
@@ -216,8 +188,6 @@ text(ax_dash, 0.65, 1.00, 'RPM (x1000)', 'Color', 'yellow', 'FontSize', 11, 'Fon
 gauge_needle_rpm = plot(ax_dash, [0.65 0.65], [0.80 0.98], 'r-', 'LineWidth', 4);
 
 
-prev_v = 0;
-prev_brake_input = 0;
 
 while running && ishandle(fig)
     tic;
@@ -237,61 +207,40 @@ while running && ishandle(fig)
     brake = brake + (target_brake - brake) * 0.3;
     steer_angle = steer_angle + (target_steer - steer_angle) * 0.2;
     
-    % CRUISE CONTROL (from your Simulink model)
-    if cruise_enabled && ~keys.up
+    % CRUISE CONTROL: PI controller, paused while a pedal is pressed
+    if cruise_enabled && ~keys.up && ~keys.down
         speed_error = cruise_target - v;
-        cruise_output = 0.6 * speed_error + 0.2 * speed_error * dt;  % PID
-        cruise_output = max(0, min(1, cruise_output));
-        throttle = cruise_output;
-    end
-    
-    % PHYSICS (from your Simulink model)
-    F_engine = throttle * 4000 * engine_gain * (gear/r);
-    F_drag = dragGain * v^2;
-    F_roll = m * g * Cr;
-    F_slope = m * g * sin(5 * pi/180);  % 5 degree slope
-    
-    % ABS SYSTEM (from your Simulink model)
-    raw_brake_force = brake * 5000 * brake_gain;
-    
-    % Estimate slip from deceleration
-    decel = (v - prev_v) / dt;
-    slip_ratio = abs(decel) / (g + 0.001);
-    
-    % ABS activates if slip > 0.2
-    if slip_ratio > 0.2 && brake > 0.1
-        abs_active = true;
-        F_brake = raw_brake_force * 0.25;  % Reduce braking
-        if prev_brake_input < 0.1 && brake > 0.1
-            abs_activations = abs_activations + 1;
+        throttle = 0.6*speed_error + 0.2*cruise_integral;
+        if throttle > 0 && throttle < 1     % stop integrating while the pedal is saturated
+            cruise_integral = cruise_integral + speed_error*dt;
         end
-    else
-        abs_active = false;
-        F_brake = raw_brake_force;
+        throttle = max(0, min(1, throttle));
     end
+    if brake < 0.01, brake = 0; end         % the smoothed pedal never quite reaches zero
     
-    prev_brake_input = brake;
-    
-    % Net force
-    F_net = F_engine - F_brake - F_drag - F_roll - F_slope;
-    
-    % Acceleration
-    accel = F_net / m;
+    % PHYSICS: one shared function. The track is a closed flat loop, so grade = 0.
+    [state, forces] = vehicle_step(state, throttle, brake, 0, p.mu, dt, p);
+    v = state.v;
+    accel = state.a;
+    F_engine = forces.F_drive;
+    F_brake = forces.F_brake;
+    F_drag = forces.F_drag;
+    F_net = forces.F_net;
+    slip_ratio = max(forces.slip);          % (car speed - wheel speed) / car speed
+    engine_rpm = forces.rpm;
+    abs_active = any(state.abs_active);
+    abs_activations = state.abs_count;
     
     % G-force
-    gforce = abs(accel) / g;
+    gforce = abs(accel) / p.g;
     max_gforce = max(max_gforce, gforce);
-    
-    % Update speed
-    prev_v = v;
-    v = v + accel * dt;
-    v = max(0, min(v, max_speed));
     
     % Steering (bicycle model)
     if abs(v) > 0.1
-        steer_rad = steer_angle * pi/180;
-        turn_radius = L / tan(steer_rad + eps);
-        omega = v / turn_radius;
+        % Heading is measured anticlockwise, so steering right (+) reduces it.
+        % The tyres cannot corner harder than mu*g, so the turn rate is capped.
+        omega = -v * tan(steer_angle*pi/180) / p.L;
+        omega = max(-p.mu*p.g/v, min(p.mu*p.g/v, omega));
         theta = theta + omega * dt;
     end
     
@@ -307,9 +256,7 @@ while running && ishandle(fig)
     % Calculate energy consumption (Work = Force × Distance)
     energy_used = energy_used + F_engine * v * dt;  % Joules
     
-    % Calculate RPM from speed and gear ratio
-    wheel_rpm = (v / (2 * pi * r)) * 60;  % Wheel RPM
-    engine_rpm = wheel_rpm * gear;  % Engine RPM
+    max_rpm = max(max_rpm, engine_rpm);
     
     % Trail
     trail_x = [trail_x; x];
@@ -320,10 +267,10 @@ while running && ishandle(fig)
     end
     
     % Update graphics
-    R = [cos(theta) -sin(theta); sin(theta) cos(theta)];
-    rotated_car = (R * car_shape')';
+    R = [sin(theta) cos(theta); -cos(theta) sin(theta)];   % rotate by theta - 90 deg
+    rotated_car = (R * car_shape')';   % car_shape points along +y
     
-    if isvalid(car_patch)
+    if ishghandle(car_patch)
         set(car_patch, 'XData', rotated_car(:,1)+x, 'YData', rotated_car(:,2)+y);
         
         % Change car color if ABS active
@@ -334,13 +281,13 @@ while running && ishandle(fig)
         end
     end
     
-    if isvalid(dir_line)
+    if ishghandle(dir_line)
         dir_end_x = x + 10*cos(theta);
         dir_end_y = y + 10*sin(theta);
         set(dir_line, 'XData', [x dir_end_x], 'YData', [y dir_end_y]);
     end
     
-    if isvalid(trail_plot)
+    if ishghandle(trail_plot)
         set(trail_plot, 'XData', trail_x, 'YData', trail_y);
     end
     
@@ -349,32 +296,32 @@ while running && ishandle(fig)
     ylim(ax_main, [y-50, y+50]);
     
     % Dashboard updates
-    if isvalid(txt_speed)
+    if ishghandle(txt_speed)
         set(txt_speed, 'String', sprintf('%.1f m/s (%.0f km/h)', v, v*3.6));
     end
-    if isvalid(txt_rpm)
+    if ishghandle(txt_rpm)
         set(txt_rpm, 'String', sprintf('RPM: %.0f', engine_rpm));
     end
-    if isvalid(txt_gear)
-        set(txt_gear, 'String', sprintf('Gear Ratio: %.1f:1', gear));
+    if ishghandle(txt_gear)
+        set(txt_gear, 'String', sprintf('Gear: %d (%.1f:1)', state.gear, p.ratios(state.gear)));
     end
-    if isvalid(txt_throttle)
+    if ishghandle(txt_throttle)
         set(txt_throttle, 'String', sprintf('Throttle: %d%%', round(throttle*100)));
     end
-    if isvalid(txt_brake)
+    if ishghandle(txt_brake)
         set(txt_brake, 'String', sprintf('Brake: %d%%', round(brake*100)));
     end
-    if isvalid(txt_steering)
+    if ishghandle(txt_steering)
         set(txt_steering, 'String', sprintf('Steering: %+.1f°', steer_angle));
     end
-    if isvalid(txt_cruise)
+    if ishghandle(txt_cruise)
         if cruise_enabled
             set(txt_cruise, 'String', sprintf('🎯 CRUISE: ON (%.0f m/s)', cruise_target), 'Color', 'green');
         else
             set(txt_cruise, 'String', 'CRUISE: OFF', 'Color', [0.5 0.5 0.5]);
         end
     end
-    if isvalid(txt_abs)
+    if ishghandle(txt_abs)
         if abs_active
             set(txt_abs, 'String', '⚠ ABS ACTIVE', 'Color', 'red');
         else
@@ -383,41 +330,41 @@ while running && ishandle(fig)
     end
     
     % Engineering metrics
-    if isvalid(txt_engine_force)
+    if ishghandle(txt_engine_force)
         set(txt_engine_force, 'String', sprintf('F_engine: %.0f N', F_engine));
     end
-    if isvalid(txt_brake_force)
+    if ishghandle(txt_brake_force)
         set(txt_brake_force, 'String', sprintf('F_brake: %.0f N', F_brake));
     end
-    if isvalid(txt_drag_force)
+    if ishghandle(txt_drag_force)
         set(txt_drag_force, 'String', sprintf('F_drag: %.0f N', F_drag));
     end
-    if isvalid(txt_net_force)
+    if ishghandle(txt_net_force)
         set(txt_net_force, 'String', sprintf('F_net: %.0f N', F_net));
     end
-    if isvalid(txt_power)
+    if ishghandle(txt_power)
         power_kw = (F_engine * v) / 1000;  % kW
         set(txt_power, 'String', sprintf('Power: %.1f kW (%.1f HP)', power_kw, power_kw*1.34));
     end
-    if isvalid(txt_gforce)
+    if ishghandle(txt_gforce)
         set(txt_gforce, 'String', sprintf('G-Force: %.2f g', gforce));
     end
-    if isvalid(txt_slip)
+    if ishghandle(txt_slip)
         set(txt_slip, 'String', sprintf('Slip: %.2f', slip_ratio));
     end
-    if isvalid(txt_laptime)
+    if ishghandle(txt_laptime)
         set(txt_laptime, 'String', sprintf('Time: %.1f s', lap_time));
     end
-    if isvalid(txt_maxspeed)
+    if ishghandle(txt_maxspeed)
         set(txt_maxspeed, 'String', sprintf('Max: %.1f m/s', max_speed_reached));
     end
-    if isvalid(txt_maxg)
+    if ishghandle(txt_maxg)
         set(txt_maxg, 'String', sprintf('Max G: %.2f g', max_gforce));
     end
-    if isvalid(txt_abs_count)
+    if ishghandle(txt_abs_count)
         set(txt_abs_count, 'String', sprintf('ABS Events: %d', abs_activations));
     end
-    if isvalid(txt_efficiency)
+    if ishghandle(txt_efficiency)
         if distance_traveled > 0
             efficiency = (energy_used / 1000000) / (distance_traveled / 1000);  % MJ/km
             set(txt_efficiency, 'String', sprintf('Energy: %.2f MJ/km', efficiency));
@@ -425,8 +372,8 @@ while running && ishandle(fig)
     end
     
     % Speedometer needle
-    if isvalid(gauge_needle_speed)
-        speed_ratio = v / max_speed;
+    if ishghandle(gauge_needle_speed)
+        speed_ratio = min(v / max_speed, 1);
         needle_angle = pi - speed_ratio * pi;
         needle_x = 0.65 + 0.18 * cos(needle_angle);
         needle_y = 0.35 + 0.18 * sin(needle_angle);
@@ -442,7 +389,7 @@ while running && ishandle(fig)
     end
     
     % RPM needle
-    if isvalid(gauge_needle_rpm)
+    if ishghandle(gauge_needle_rpm)
         rpm_ratio = min(engine_rpm / 7000, 1.0);
         needle_angle_rpm = pi - rpm_ratio * pi;
         needle_x_rpm = 0.65 + 0.18 * cos(needle_angle_rpm);
@@ -458,7 +405,7 @@ while running && ishandle(fig)
         end
     end
     
-    drawnow limitrate;
+    drawnow;
     
     elapsed = toc;
     if elapsed < dt
@@ -472,7 +419,7 @@ disp('━━━━━━━━━━━━━━━━━━━━━━━━�
 disp(['Total Time: ' num2str(lap_time, '%.1f') ' s']);
 disp(['Distance: ' num2str(distance_traveled, '%.1f') ' m']);
 disp(['Max Speed: ' num2str(max_speed_reached*3.6, '%.1f') ' km/h']);
-disp(['Max RPM: ' num2str(max(engine_rpm, max_speed_reached/(2*pi*r)*60*gear), '%.0f')]);
+disp(['Max RPM: ' num2str(max_rpm, '%.0f')]);
 disp(['Max G-Force: ' num2str(max_gforce, '%.2f') ' g']);
 disp(['ABS Activations: ' num2str(abs_activations)]);
 disp(['Energy Used: ' num2str(energy_used/1000000, '%.2f') ' MJ']);
@@ -496,6 +443,7 @@ disp('━━━━━━━━━━━━━━━━━━━━━━━━�
                 cruise_enabled = ~cruise_enabled;
                 if cruise_enabled
                     cruise_target = max(v, 15);  % Set to current speed or minimum
+                    cruise_integral = 0;
                 end
             case 'escape'
                 running = false;

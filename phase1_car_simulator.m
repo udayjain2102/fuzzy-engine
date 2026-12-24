@@ -16,21 +16,11 @@ disp('Starting in 2 seconds...');
 pause(2);
 
 
-% Vehicle parameters
-m = 1200;           % mass (kg)
-L = 2.7;            % wheelbase (m)
+% Vehicle: shared parameters, shared physics state
+p = vehicle_params();
+state = vehicle_state(0, p);
 max_steer = 30;     % max steering angle (degrees)
-max_speed = 50;     % max speed (m/s)
-
-% Physics
-rho = 1.225; Cd = 0.32; A = 2.2;
-Cr = 0.015; g = 9.81;
-dragGain = 0.5*rho*Cd*A;
-rollGain = m*g*Cr;
-
-% Control gains
-throttle_gain = 8000;
-brake_gain = 15000;
+max_speed = 50;     % top of the speed gauge (m/s)
 steer_rate = 60;    % degrees per second
 
 % Simulation
@@ -148,7 +138,6 @@ text(ax_dash, 0.7, 0.85, 'SPEED (m/s)', 'Color', 'cyan', 'FontSize', 12, 'FontWe
 gauge_needle = plot(ax_dash, [0.7 0.7], [0.7 0.85], 'r-', 'LineWidth', 4);
 
 
-prev_v = 0;
 while running && ishandle(fig)
     tic;
     
@@ -176,30 +165,23 @@ while running && ishandle(fig)
     steer_angle = steer_angle + (target_steer - steer_angle) * dt * steer_rate / max_steer;
     steer_angle = max(-max_steer, min(max_steer, steer_angle));
     
-    % Calculate forces
-    F_drive = throttle * throttle_gain;
-    F_brake = brake * brake_gain;
-    F_drag = dragGain * v^2;
-    F_roll = rollGain * sign(v);
+    if brake < 0.01, brake = 0; end         % the smoothed pedal never quite reaches zero
     
-    F_net = F_drive - F_brake - F_drag - F_roll;
-    
-    % Acceleration
-    a = F_net / m;
-    
-    % Update speed
-    v = v + a * dt;
-    v = max(0, min(v, max_speed)); % Clamp to [0, max_speed]
+    % Physics: one shared function, flat road
+    state = vehicle_step(state, throttle, brake, 0, p.mu, dt, p);
+    v = state.v;
+    a = state.a;
     
     % Calculate G-force
-    gforce = abs(a) / g;
+    gforce = abs(a) / p.g;
     max_gforce = max(max_gforce, gforce);
     
     % Bicycle model kinematics
     if abs(v) > 0.1
-        steer_rad = steer_angle * pi/180;
-        turn_radius = L / tan(steer_rad + eps);
-        omega = v / turn_radius; % angular velocity
+        % Heading is measured anticlockwise, so steering right (+) reduces it.
+        % The tyres cannot corner harder than mu*g, so the turn rate is capped.
+        omega = -v * tan(steer_angle*pi/180) / p.L;
+        omega = max(-p.mu*p.g/v, min(p.mu*p.g/v, omega));
         theta = theta + omega * dt;
     end
     
@@ -222,8 +204,8 @@ while running && ishandle(fig)
     end
     
     % Rotate car shape
-    R = [cos(theta) -sin(theta); sin(theta) cos(theta)];
-    rotated_car = (R * car_shape')';
+    R = [sin(theta) cos(theta); -cos(theta) sin(theta)];   % rotate by theta - 90 deg
+    rotated_car = (R * car_shape')';   % car_shape points along +y
     
     % Update graphics
     set(car_patch, 'XData', rotated_car(:,1)+x, 'YData', rotated_car(:,2)+y);
@@ -239,37 +221,37 @@ while running && ishandle(fig)
     ylim([y-50, y+50]);
     
     % Update dashboard (with validity checks)
-    if isvalid(txt_speed)
+    if ishghandle(txt_speed)
         set(txt_speed, 'String', sprintf('SPEED: %.1f m/s (%.1f km/h)', v, v*3.6));
     end
-    if isvalid(txt_throttle)
+    if ishghandle(txt_throttle)
         set(txt_throttle, 'String', sprintf('Throttle: %d%%', round(throttle*100)));
     end
-    if isvalid(txt_brake)
+    if ishghandle(txt_brake)
         set(txt_brake, 'String', sprintf('Brake: %d%%', round(brake*100)));
     end
-    if isvalid(txt_steering)
+    if ishghandle(txt_steering)
         set(txt_steering, 'String', sprintf('Steering: %+.1f°', steer_angle));
     end
-    if isvalid(txt_gforce)
+    if ishghandle(txt_gforce)
         set(txt_gforce, 'String', sprintf('G-Force: %.2f g', gforce));
     end
-    if isvalid(txt_position)
+    if ishghandle(txt_position)
         set(txt_position, 'String', sprintf('Position: (%.1f, %.1f)', x, y));
     end
-    if isvalid(txt_laptime)
+    if ishghandle(txt_laptime)
         set(txt_laptime, 'String', sprintf('Time: %.1f s', lap_time));
     end
-    if isvalid(txt_maxspeed)
+    if ishghandle(txt_maxspeed)
         set(txt_maxspeed, 'String', sprintf('Max Speed: %.1f m/s', max_speed_reached));
     end
-    if isvalid(txt_maxg)
+    if ishghandle(txt_maxg)
         set(txt_maxg, 'String', sprintf('Max G: %.2f g', max_gforce));
     end
     
     % Update speedometer needle
-    if isvalid(gauge_needle)
-        speed_ratio = v / max_speed;
+    if ishghandle(gauge_needle)
+        speed_ratio = min(v / max_speed, 1);
         needle_angle = pi - speed_ratio * pi;
         needle_x = 0.7 + 0.15 * cos(needle_angle);
         needle_y = 0.7 + 0.15 * sin(needle_angle);
@@ -285,15 +267,13 @@ while running && ishandle(fig)
         end
     end
     
-    drawnow limitrate;
+    drawnow;
     
     % Maintain frame rate
     elapsed = toc;
     if elapsed < dt
         pause(dt - elapsed);
     end
-    
-    prev_v = v;
 end
 
 disp('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');

@@ -1,18 +1,12 @@
 function animate_car_3d()
-% ANIMATE_CAR_3D - Simple 3D animation using manual simulation
-% Run this AFTER building your model with build_car
-
-model = 'full_car';
-
-% Make sure model is loaded
-if ~bdIsLoaded(model)
-    error('Model not loaded. Run build_car first!');
-end
+% ANIMATE_CAR_3D - 3D animation of a 20 s drive up a 5 degree slope
+% Throttle 60% from 1 s, brake 70% from 8 s. Uses vehicle_step.m; no Simulink needed.
 
 disp(' Starting manual simulation with animation...');
 
 % Get initial conditions and parameters
-m = 1200;
+p = vehicle_params();
+state = vehicle_state(0, p);
 stopTime = 20;
 dt = 0.02;  % time step
 time = 0:dt:stopTime;
@@ -72,15 +66,7 @@ wheel4 = patch(wheelX*0+carLength-0.8, wheelY+carWidth-0.5, wheelZ+wheelRadius, 
 
 xlim([0 50]); ylim([-2 6]); zlim([0 3]);
 
-% Physics parameters
-rho = 1.225; Cd = 0.32; A = 2.2;
-Cr = 0.015; g = 9.81;
-dragGain = 0.5*rho*Cd*A;
-r = 0.30; gear = 9;
-engine_gain = 350;
-brake_gain = 9000;
-slope_deg = 5;
-slope_rad = slope_deg * pi/180;
+slope_rad = 5 * pi/180;
 
 % Simple simulation loop with live animation
 updateInterval = 10; % Update display every N steps
@@ -100,24 +86,11 @@ for i = 2:N
         brake = 0.7;
     end
     
-    % Forces
-    F_throttle = throttle * 4000 * engine_gain * (gear/r);
-    F_brake = brake * 5000 * brake_gain;
-    F_drag = dragGain * speed(i-1)^2;
-    F_roll = m * g * Cr;
-    F_slope = m * g * sin(slope_rad);
-    
-    % Net force
-    F_net = F_throttle - F_drag - F_roll - F_slope - F_brake;
-    
-    % Acceleration
-    accel(i) = F_net / m;
-    
-    % Integrate
-    speed(i) = speed(i-1) + accel(i) * dt;
-    if speed(i) < 0, speed(i) = 0; end
-    
-    position(i) = position(i-1) + speed(i) * dt;
+    % Physics: one shared function
+    state = vehicle_step(state, throttle, brake, slope_rad, p.mu, dt, p);
+    accel(i) = state.a;
+    speed(i) = state.v;
+    position(i) = state.x;
     
     % Update animation every few steps
     if mod(i, updateInterval) == 0
@@ -142,7 +115,7 @@ for i = 2:N
         title(sprintf('Time: %.1fs | Speed: %.1f m/s (%.1f km/h)', ...
                       t, spd, spd*3.6), 'FontSize', 14, 'FontWeight', 'bold');
         
-        drawnow limitrate;
+        drawnow;
     end
 end
 

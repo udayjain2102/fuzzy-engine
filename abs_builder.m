@@ -1,46 +1,21 @@
 function abs_builder
+% ABS_BUILDER  Ideal ABS: the brakes can ask for more than the tyres can give, and the
+% saturation block holds the force at the friction limit. Real wheel slip needs a wheel
+% speed state; that version is in vehicle_step.m.
+% Run car first. NOT RUN: written without access to Simulink.
 
 model = 'full_car';
 open_system(model);
 
-g = 9.81;
+p = vehicle_params();
+set_param([model '/BrakeGain'],'Gain',num2str(p.brake_capacity_g*p.m*p.g));
 
+ensureBlock([model '/ABSLimit'],'simulink/Discontinuities/Saturation');
+set_param([model '/ABSLimit'],'LowerLimit','0','UpperLimit',num2str(p.mu*p.m*p.g));
 
-ensureBlock([model '/DecelDiff'],'simulink/Discrete/Discrete Derivative');
-
-
-safe_line(model,'Integrator/1','DecelDiff/1');
-
-
-ensureBlock([model '/SlipCalc'],'simulink/Math Operations/Gain');
-set_param([model '/SlipCalc'],'Gain',sprintf('1/%f',g));
-
-safe_line(model,'DecelDiff/1','SlipCalc/1');
-
-
-ensureBlock([model '/SlipLimit'],'simulink/Logic and Bit Operations/Compare To Constant');
-set_param([model '/SlipLimit'],'const','0.2');
-
-safe_line(model,'SlipCalc/1','SlipLimit/1');
-
-
-ensureBlock([model '/ABSSwitch'],'simulink/Signal Routing/Switch');
-set_param([model '/ABSSwitch'],'Threshold','0.5');
-
-% Control input (ABS active)
-safe_line(model,'SlipLimit/1','ABSSwitch/1');
-
-% True: ABS reduces braking
-ensureBlock([model '/ABSBrakeGain'],'simulink/Math Operations/Gain');
-set_param([model '/ABSBrakeGain'],'Gain','0.25');
-safe_line(model,'BrakeGain/1','ABSBrakeGain/1');
-safe_line(model,'ABSBrakeGain/1','ABSSwitch/3');
-
-% False: normal brake
-safe_line(model,'BrakeGain/1','ABSSwitch/2');
-
-
-safe_line(model,'ABSSwitch/1','BrakeForce/1');
+unwire(model,'BrakeGain/1','Sum/4');
+safe_line(model,'BrakeGain/1','ABSLimit/1');
+safe_line(model,'ABSLimit/1','Sum/4');
 
 save_system(model);
 
@@ -56,5 +31,10 @@ end
 
 function safe_line(model,src,dst)
     try, add_line(model,src,dst,'autorouting','on');
+    catch, end
+end
+
+function unwire(model,src,dst)
+    try, delete_line(model,src,dst);
     catch, end
 end

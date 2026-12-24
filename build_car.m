@@ -1,5 +1,9 @@
 function build_car
 % BUILD_CAR — full car model with pedals + viewer + gauge
+% Constants come from vehicle_params. The car is held in 2nd gear with constant peak
+% torque, so the model is only valid below the 2nd-gear redline (about 97 km/h).
+% NOT RUN: written without access to Simulink. vehicle_step.m is the tested model.
+% Delete any old full_car.slx first, because existing lines are not replaced.
 model = 'full_car';
 
 
@@ -15,16 +19,12 @@ end
 open_system(model);
 
 
-m  = 1200;
-rho = 1.225; Cd = 0.32; A = 2.2;
-Cr = 0.015; g = 9.81;
-dragGain = 0.5*rho*Cd*A;
-r = 0.30; gear = 9;
-engine_gain = 350;
-brake_gain  = 9000;
+p = vehicle_params();
+m = p.m;  g = p.g;  Cr = p.Cr;
+dragGain = 0.5*p.rho*p.Cd*p.A;
 
 
-build_vehicle3D(model);
+build_vehicle3D(model, m);
 
 
 % Throttle slider - delete if exists, then recreate
@@ -58,23 +58,22 @@ catch
 end
 
 ensureBlock([model '/ThrottleGain'],'simulink/Math Operations/Gain');
-set_param([model '/ThrottleGain'],'Gain','4000');
+set_param([model '/ThrottleGain'],'Gain','1');              % pedal 0..1
 
 ensureBlock([model '/BrakeGain'],           'simulink/Math Operations/Gain');
-set_param([model '/BrakeGain'],'Gain','5000');
+set_param([model '/BrakeGain'],'Gain',num2str(p.brake_capacity_g*m*g));   % N, hardware
 
 ensureBlock([model '/EngineGain'],'simulink/Math Operations/Gain');
-set_param([model '/EngineGain'],'Gain',num2str(engine_gain));
+set_param([model '/EngineGain'],'Gain',num2str(max(p.torque)));   % N m
 
 ensureBlock([model '/GearGain'],'simulink/Math Operations/Gain');
-set_param([model '/GearGain'],'Gain',num2str(gear/r));
+set_param([model '/GearGain'],'Gain',num2str(p.ratios(2)*p.eta/p.r));
 
-ensureBlock([model '/BrakeForce'],'simulink/Math Operations/Gain');
-set_param([model '/BrakeForce'],'Gain',num2str(brake_gain));
+% Ideal ABS: brake force is held at the most the tyres can give
+ensureBlock([model '/ABSLimit'],'simulink/Discontinuities/Saturation');
+set_param([model '/ABSLimit'],'LowerLimit','0','UpperLimit',num2str(p.mu*m*g));
 
 ensureBlock([model '/v2'],'simulink/Math Operations/Product');
-ensureBlock([model '/One'],'simulink/Sources/Constant');
-set_param([model '/One'],'Value','1');
 
 ensureBlock([model '/DragGain'],'simulink/Math Operations/Gain');
 set_param([model '/DragGain'],'Gain',num2str(dragGain));
@@ -95,23 +94,8 @@ ensureBlock([model '/SlopeForce'],'simulink/Math Operations/Gain');
 set_param([model '/SlopeForce'],'Gain',num2str(m*g));
 
 ensureBlock([model '/NetForceSum'],'simulink/Math Operations/Sum');
-set_param([model '/NetForceSum'],'Inputs','+---');
+set_param([model '/NetForceSum'],'Inputs','+----');
 
-
-ensureBlock([model '/DecelDiff'],'simulink/Discrete/Discrete Derivative');
-
-ensureBlock([model '/SlipCalc'], 'simulink/Math Operations/Gain');
-set_param([model '/SlipCalc'],'Gain',sprintf('1/%f',g));
-
-ensureBlock([model '/SlipLimit'],...
-            'simulink/Logic and Bit Operations/Compare To Constant');
-set_param([model '/SlipLimit'],'const','0.2');
-
-ensureBlock([model '/ABSSwitch'],'simulink/Signal Routing/Switch');
-set_param([model '/ABSSwitch'],'Threshold','0.5');
-
-ensureBlock([model '/ABSBrakeGain'],'simulink/Math Operations/Gain');
-set_param([model '/ABSBrakeGain'],'Gain','0.25');
 
 % Pedals to gains
 safe_line(model,'Throttle/1','ThrottleGain/1');
@@ -121,15 +105,12 @@ safe_line(model,'Brake/1','BrakeGain/1');
 safe_line(model,'ThrottleGain/1','EngineGain/1');
 safe_line(model,'EngineGain/1','GearGain/1');
 
-% Brake chain with ABS
-safe_line(model,'BrakeGain/1','ABSBrakeGain/1');
-safe_line(model,'ABSBrakeGain/1','ABSSwitch/3');
-safe_line(model,'BrakeGain/1','ABSSwitch/2');
-safe_line(model,'ABSSwitch/1','BrakeForce/1');
+% Brake chain with ideal ABS
+safe_line(model,'BrakeGain/1','ABSLimit/1');
 
 % Velocity to drag
-safe_line(model,'Vehicle3D/Vehicle Speed','v2/1');
-safe_line(model,'One/1','v2/2');
+safe_line(model,'Vehicle3D/1','v2/1');
+safe_line(model,'Vehicle3D/1','v2/2');   % v*v, because drag grows with speed squared
 safe_line(model,'v2/1','DragGain/1');
 
 % Slope
@@ -137,20 +118,15 @@ safe_line(model,'Slope_deg/1','SlopeToRad/1');
 safe_line(model,'SlopeToRad/1','sin/1');
 safe_line(model,'sin/1','SlopeForce/1');
 
-% Net force sum: throttle - drag - slope - brake
+% Net force sum: throttle - drag - slope - brake - rolling
 safe_line(model,'GearGain/1','NetForceSum/1');
 safe_line(model,'DragGain/1','NetForceSum/2');
 safe_line(model,'SlopeForce/1','NetForceSum/3');
-safe_line(model,'BrakeForce/1','NetForceSum/4');
+safe_line(model,'ABSLimit/1','NetForceSum/4');
+safe_line(model,'Froll/1','NetForceSum/5');
 
 % Net force to vehicle
-safe_line(model,'NetForceSum/1','Vehicle3D/Accel');
-
-% ABS slip calculation
-safe_line(model,'Vehicle3D/Vehicle Speed','DecelDiff/1');
-safe_line(model,'DecelDiff/1','SlipCalc/1');
-safe_line(model,'SlipCalc/1','SlipLimit/1');
-safe_line(model,'SlipLimit/1','ABSSwitch/1');
+safe_line(model,'NetForceSum/1','Vehicle3D/1');
 
 
 add_vehicle_viewer(model);
@@ -161,18 +137,20 @@ disp('✔ Car built — press RUN and use the sliders to drive!');
 end
 
 
-function build_vehicle3D(model)
+function build_vehicle3D(model, m)
 if ~bdIsLoaded(model), load_system(model); end
 carPath = [model '/Vehicle3D'];
 
 if blockExists(carPath), delete_block(carPath); end
 
-add_block('simulink/Ports & Subsystems/Subsystem',carPath);
+add_block('built-in/Subsystem',carPath);        % empty; port order below sets port numbers
 set_param(carPath,'Position',[600 200 900 450]);
 
-add_block('simulink/Ports & Subsystems/In1', [carPath '/Accel']);
+add_block('simulink/Ports & Subsystems/In1', [carPath '/Net Force']);
 
 add_block('simulink/Continuous/Integrator', [carPath '/v']);
+set_param([carPath '/v'],'LimitOutput','on',...
+    'LowerSaturationLimit','0','UpperSaturationLimit','inf');   % brakes cannot reverse the car
 add_block('simulink/Continuous/Integrator', [carPath '/Position']);
 add_block('simulink/Math Operations/Gain',   [carPath '/Mass']);
 add_block('simulink/Math Operations/Sum',    [carPath '/Sum']);
@@ -180,10 +158,10 @@ add_block('simulink/Math Operations/Sum',    [carPath '/Sum']);
 add_block('simulink/Ports & Subsystems/Out1',[carPath '/Vehicle Speed']);
 add_block('simulink/Ports & Subsystems/Out1',[carPath '/Vehicle Position']);
 
-set_param([carPath '/Mass'],'Gain','1/1200');
+set_param([carPath '/Mass'],'Gain',num2str(1/m, 10));
 set_param([carPath '/Sum'],'Inputs','+');
 
-add_line(carPath,'Accel/1','Sum/1');
+add_line(carPath,'Net Force/1','Sum/1');
 add_line(carPath,'Sum/1','Mass/1');
 add_line(carPath,'Mass/1','v/1');
 add_line(carPath,'v/1','Vehicle Speed/1');
@@ -203,7 +181,7 @@ if blockExists([model '/ZeroLine']), delete_block([model '/ZeroLine']); end
 add_block('simulink/Sources/Constant',[model '/ZeroLine']);
 set_param([model '/ZeroLine'],'Value','0');
 
-safe_line(model,'Vehicle3D/Vehicle Position','VehicleViewer2D/1');
+safe_line(model,'Vehicle3D/2','VehicleViewer2D/1');
 safe_line(model,'ZeroLine/1','VehicleViewer2D/2');
 end
 
@@ -222,7 +200,7 @@ catch
     disp('Note: Using Scope instead of Gauge for speed display.');
 end
 
-safe_line(model,'Vehicle3D/Vehicle Speed','SpeedGauge/1');
+safe_line(model,'Vehicle3D/1','SpeedGauge/1');
 end
 
 

@@ -21,7 +21,7 @@ disp('╚═══════════════════════�
 disp(' ');
 disp('This demo showcases:');
 disp('  ✓ Real-time interactive driving simulator');
-disp('  ✓ Simulink-based physics engine (ABS, Cruise Control)');
+disp('  ✓ One shared physics engine (gears, tyre grip, wheel-slip ABS)');
 disp('  ✓ Automated performance testing suite');
 disp('  ✓ Engineering analysis and reporting');
 disp(' ');
@@ -88,7 +88,7 @@ disp('Running comprehensive test suite...');
 disp(' ');
 
 % Run all tests
-test_results = run_all_performance_tests();
+test_results = run_scenarios();
 
 % Save test data
 save([results_dir '/test_results.mat'], 'test_results');
@@ -174,172 +174,6 @@ end
 %% ═══════════════════════════════════════════════════════════════
 %%                    HELPER FUNCTIONS
 %% ═══════════════════════════════════════════════════════════════
-
-function results = run_all_performance_tests()
-    % Run all four performance tests
-    
-    disp('Running Test 1/4: Acceleration Test...');
-    results.accel = run_acceleration_test();
-    
-    disp('Running Test 2/4: Braking Test...');
-    results.brake = run_braking_test();
-    
-    disp('Running Test 3/4: Hill Climb Test...');
-    results.hill = run_hill_climb_test();
-    
-    disp('Running Test 4/4: Wet Road Test...');
-    results.wet = run_wet_road_test(results.brake);
-    
-    disp('✔ All tests complete!');
-end
-
-function results = run_acceleration_test()
-    m = 1200;
-    dragGain = 0.4365;
-    rollGain = 176.58;
-    engine_force = 4000 * 350 * (9/0.3);
-    
-    dt = 0.01;
-    v = 0;
-    t = 0;
-    distance = 0;
-    target_speed = 60 / 3.6;
-    
-    n_steps = ceil(30/dt);
-    time_log = zeros(n_steps, 1);
-    speed_log = zeros(n_steps, 1);
-    accel_log = zeros(n_steps, 1);
-    idx = 0;
-    
-    while v < target_speed && t < 30
-        F_net = engine_force - dragGain * v^2 - rollGain;
-        a = F_net / m;
-        v = v + a * dt;
-        distance = distance + v * dt;
-        t = t + dt;
-        
-        idx = idx + 1;
-        time_log(idx) = t;
-        speed_log(idx) = v * 3.6;
-        accel_log(idx) = a;
-    end
-    
-    results.time_to_60 = t;
-    results.distance = distance;
-    results.avg_accel = mean(accel_log(1:idx));
-    results.time_log = time_log(1:idx);
-    results.speed_log = speed_log(1:idx);
-    results.accel_log = accel_log(1:idx);
-end
-
-function results = run_braking_test()
-    m = 1200;
-    brake_force_max = 5000 * 9000;
-    g = 9.81;
-    
-    v = 50 / 3.6;
-    dt = 0.001;
-    t = 0;
-    distance = 0;
-    
-    n_steps = ceil(10/dt);
-    time_log = zeros(n_steps, 1);
-    speed_log = zeros(n_steps, 1);
-    distance_log = zeros(n_steps, 1);
-    abs_log = zeros(n_steps, 1);
-    idx = 0;
-    
-    while v > 0.1 && t < 10 && idx < n_steps
-        slip = (brake_force_max / m) / g;
-        if slip > 0.2
-            F_brake = brake_force_max * 0.25;
-            abs_active = 1;
-        else
-            F_brake = brake_force_max;
-            abs_active = 0;
-        end
-        
-        a = -F_brake / m;
-        v = v + a * dt;
-        v = max(0, v);
-        distance = distance + v * dt;
-        t = t + dt;
-        
-        idx = idx + 1;
-        time_log(idx) = t;
-        speed_log(idx) = v * 3.6;
-        distance_log(idx) = distance;
-        abs_log(idx) = abs_active;
-    end
-    
-    results.braking_distance = distance;
-    results.braking_time = t;
-    results.abs_interventions = sum(diff([0; abs_log(1:idx)]) > 0);
-    results.time_log = time_log(1:idx);
-    results.speed_log = speed_log(1:idx);
-    results.distance_log = distance_log(1:idx);
-end
-
-function results = run_hill_climb_test()
-    m = 1200;
-    g = 9.81;
-    slope = 15 * pi/180;
-    dragGain = 0.4365;
-    rollGain = 176.58;
-    engine_force = 4000 * 350 * (9/0.3);
-    
-    dt = 0.01;
-    v = 10;
-    t = 0;
-    distance = 0;
-    
-    n_steps = ceil(60/dt);
-    time_log = zeros(n_steps, 1);
-    power_log = zeros(n_steps, 1);
-    idx = 0;
-    
-    while distance < 100 && t < 60 && v > 0
-        F_slope = m * g * sin(slope);
-        F_net = engine_force - dragGain * v^2 - rollGain - F_slope;
-        a = F_net / m;
-        v = v + a * dt;
-        v = max(0, v);
-        distance = distance + v * dt;
-        t = t + dt;
-        
-        idx = idx + 1;
-        time_log(idx) = t;
-        power_log(idx) = engine_force * v / 1000;
-    end
-    
-    results.climb_time = t;
-    results.avg_power = mean(power_log(1:idx));
-    results.time_log = time_log(1:idx);
-    results.power_log = power_log(1:idx);
-end
-
-function results = run_wet_road_test(dry_results)
-    m = 1200;
-    brake_force_max = 5000 * 9000 * 0.5;  % Wet friction
-    
-    v = 50 / 3.6;
-    dt = 0.001;
-    t = 0;
-    distance = 0;
-    
-    while v > 0.1 && t < 15
-        F_brake = brake_force_max;
-        a = -F_brake / m;
-        v = v + a * dt;
-        v = max(0, v);
-        distance = distance + v * dt;
-        t = t + dt;
-    end
-    
-    results.wet_distance = distance;
-    results.dry_distance = dry_results.braking_distance;
-    results.distance_increase = ((distance - dry_results.braking_distance) / dry_results.braking_distance) * 100;
-end
 
 function create_report_figures(results, results_dir)
     % Figure 1: Acceleration Performance
